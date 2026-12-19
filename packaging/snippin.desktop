@@ -1,0 +1,23 @@
+[Desktop Entry]
+Type=Application
+Name=Snippin
+Name[zh_CN]=Snippin 截图贴图
+Comment=Lightweight screenshot and floating pin tool (F1 capture, F3 pin)
+Comment[zh_CN]=轻量级截图与悬停贴图工具 (F1 截图 / F3 悬停)
+Exec=/usr/bin/snippin capture
+Icon=snippin
+Terminal=false
+Categories=Utility;Graphics;
+Keywords=screenshot;snip;pin;capture;截图;贴图;
+StartupNotify=false
+Actions=pin;reset-permission;
+
+[Desktop Action pin]
+Name=Pin Screenshot (F3)
+Name[zh_CN]=悬停贴图 (F3)
+Exec=/usr/bin/snippin pin
+
+[Desktop Action reset-permission]
+Name=Reset Screen Share Permission
+Name[zh_CN]=重新选择共享屏幕
+Exec=/usr/bin/snippin reset-permission

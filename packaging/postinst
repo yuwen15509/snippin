@@ -1,0 +1,28 @@
+#!/bin/bash
+set -e
+
+if [ "$1" = "configure" ]; then
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+    fi
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database -q /usr/share/applications || true
+    fi
+
+    # Initialize GNOME F1/F3 shortcuts immediately for active desktop users
+    for bus in /run/user/*/bus; do
+        [ -S "$bus" ] || continue
+        uid="$(basename "$(dirname "$bus")")"
+        [ "$uid" -ge 1000 ] 2>/dev/null || continue
+        user="$(getent passwd "$uid" | cut -d: -f1)"
+        [ -n "$user" ] || continue
+        su - "$user" -s /bin/bash -c "
+            export DBUS_SESSION_BUS_ADDRESS='unix:path=$bus'
+            export XDG_RUNTIME_DIR='/run/user/$uid'
+            /usr/bin/snippin quit >/dev/null 2>&1 || true
+            /usr/bin/snippin init-desktop >/dev/null 2>&1 || true
+        " || true
+    done
+fi
+
+exit 0

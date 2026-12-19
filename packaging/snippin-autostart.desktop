@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Snippin Background Service
+Name[zh_CN]=Snippin 截图快捷键与后台服务
+Comment=Initialize Snippin shortcuts (F1/F3) and keep daemon ready
+Exec=/usr/bin/snippin init-desktop --daemon
+Icon=snippin
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+X-GNOME-Autostart-Delay=2

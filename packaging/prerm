@@ -1,0 +1,20 @@
+#!/bin/bash
+set -e
+
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+    for bus in /run/user/*/bus; do
+        [ -S "$bus" ] || continue
+        uid="$(basename "$(dirname "$bus")")"
+        [ "$uid" -ge 1000 ] 2>/dev/null || continue
+        user="$(getent passwd "$uid" | cut -d: -f1)"
+        [ -n "$user" ] || continue
+        su - "$user" -s /bin/bash -c "
+            export DBUS_SESSION_BUS_ADDRESS='unix:path=$bus'
+            export XDG_RUNTIME_DIR='/run/user/$uid'
+            /usr/bin/snippin quit >/dev/null 2>&1 || true
+            /usr/bin/snippin uninstall-shortcuts >/dev/null 2>&1 || true
+        " || true
+    done
+fi
+
+exit 0
