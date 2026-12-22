@@ -1,8 +1,7 @@
-"""Always-on-top floating pin window with native HiDPI rendering and freehand drawing."""
+"""Always-on-top floating pin window with native HiDPI rendering and vector annotations."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
@@ -16,29 +15,19 @@ gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import Gdk, GLib, Gtk
 from PIL import Image, ImageDraw
 
+from .annotations import (
+    BRUSH_COLORS,
+    BRUSH_WIDTHS,
+    TOOL_ELLIPSE,
+    TOOL_FREEHAND,
+    TOOL_NONE,
+    TOOL_RECT,
+    Annotation,
+    constrain_square,
+    draw_annotation,
+    draw_segment,
+)
 from .capture import copy_pil_to_clipboard, set_gtk_image_hidpi
-
-BRUSH_COLORS: list[tuple[str, tuple[int, int, int, int]]] = [
-    ("红色", (242, 51, 51, 255)),
-    ("黄色", (250, 204, 25, 255)),
-    ("绿色", (46, 199, 89, 255)),
-    ("蓝色", (46, 133, 245, 255)),
-    ("黑色", (25, 25, 25, 255)),
-    ("白色", (250, 250, 250, 255)),
-]
-
-BRUSH_WIDTHS: list[tuple[str, float]] = [
-    ("细", 2.5),
-    ("中", 4.5),
-    ("粗", 8.5),
-]
-
-
-@dataclass
-class Stroke:
-    color: tuple[int, int, int, int]
-    width: float
-    points: list[tuple[float, float]] = field(default_factory=list)
 
 
 def _default_pictures_dir() -> str:
@@ -50,43 +39,8 @@ def _default_pictures_dir() -> str:
     return str(home)
 
 
-def _draw_segment(
-    draw: ImageDraw.ImageDraw,
-    p1: tuple[float, float],
-    p2: tuple[float, float],
-    color: tuple[int, int, int, int],
-    width: float,
-) -> None:
-    w_int = max(1, int(round(width)))
-    r = width / 2.0
-    draw.line([p1, p2], fill=color, width=w_int)
-    if r >= 1.0:
-        x1, y1 = p1
-        x2, y2 = p2
-        draw.ellipse((x1 - r, y1 - r, x1 + r, y1 + r), fill=color)
-        draw.ellipse((x2 - r, y2 - r, x2 + r, y2 + r), fill=color)
-
-
-def _draw_stroke(
-    draw: ImageDraw.ImageDraw,
-    stroke: Stroke,
-    scale: float = 1.0,
-) -> None:
-    if not stroke.points:
-        return
-    width = max(1.0, stroke.width * scale)
-    pts = [(x * scale, y * scale) for x, y in stroke.points]
-    if len(pts) == 1:
-        r = max(1.0, width / 2.0)
-        x, y = pts[0]
-        draw.ellipse((x - r, y - r, x + r, y + r), fill=stroke.color)
-        return
-    for i in range(len(pts) - 1):
-        _draw_segment(draw, pts[i], pts[i + 1], stroke.color, width)
-
-
 class PinWindow(Gtk.Window):
-    """Floating frameless always-on-top window displaying a pinned screenshot at native HiDPI."""
+    """Floating frameless always-on-top window supporting drag, zoom, and annotations."""
 
     BORDER_PX = 2
 
@@ -95,6 +49,7 @@ class PinWindow(Gtk.Window):
         image: Image.Image,
         initial_scale: float | None = None,
         initial_pos: tuple[int, int] | None = None,
+        initial_annotations: list[Annotation] | None = None,
         on_destroy_cb: Callable[["PinWindow"], None] | None = None,
     ) -> None:
         super().__init__(type=Gtk.WindowType.TOPLEVEL)
@@ -106,11 +61,12 @@ class PinWindow(Gtk.Window):
         self._base_scale = self._compute_initial_scale(initial_scale)
         self._scale = self._base_scale
         self._opacity = 1.0
-        self._drawing_mode = False
+
+        self._tool: str = TOOL_NONE
         self._brush_color = BRUSH_COLORS[0][1]
         self._brush_width_logical = BRUSH_WIDTHS[1][1]
-        self._strokes: list[Stroke] = []
-        self._active_stroke: Stroke | None = None
+        self._annotations: list[Annotation] = list(initial_annotations or [])
+        self._active_ann: Annotation | None = None
         self._flush_pending = False
         self._destroyed = False
 
@@ -119,6 +75,7 @@ class PinWindow(Gtk.Window):
         self._drag_start_win = (0, 0)
         self._context_menu: Gtk.Menu | None = None
 
+        self._committed_img: Image.Image | None = None
         self._display_img: Image.Image | None = None
         self._display_draw: ImageDraw.ImageDraw | None = None
         self._css_provider = Gtk.CssProvider()
@@ -129,6 +86,7 @@ class PinWindow(Gtk.Window):
         self._rerender_display()
 
         self.connect("key-press-event", self._on_key_press)
+        self.connect("map-event", self._on_map_event)
         self.connect("destroy", self._on_window_destroy)
 
         self.show_all()
@@ -137,6 +95,7 @@ class PinWindow(Gtk.Window):
                 max(0, initial_pos[0] - self.BORDER_PX),
                 max(0, initial_pos[1] - self.BORDER_PX),
             )
+        self.stick()
         self.set_keep_above(True)
         self._update_cursor()
         self.present()
@@ -179,11 +138,18 @@ class PinWindow(Gtk.Window):
         self.set_decorated(False)
         self.set_resizable(False)
         self.set_keep_above(True)
+        self.stick()
         self.set_skip_taskbar_hint(True)
         self.set_skip_pager_hint(True)
         self.set_accept_focus(True)
         if initial_pos is None:
             self.set_position(Gtk.WindowPosition.MOUSE)
+
+    def _on_map_event(self, _widget: Gtk.Widget, _event: Gdk.EventAny) -> bool:
+        # Re-assert sticky & always-on-top after mapping so Mutter pins across all workspaces
+        self.stick()
+        self.set_keep_above(True)
+        return False
 
     def _setup_widgets(self) -> None:
         self._frame = Gtk.EventBox()
@@ -207,7 +173,7 @@ class PinWindow(Gtk.Window):
         ctx.add_provider(self._css_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
     def _update_border_style(self) -> None:
-        color = "#f25926" if self._drawing_mode else "#3898ff"
+        color = "#f25926" if self._tool != TOOL_NONE else "#3898ff"
         css = (
             f"#snippin-frame {{ "
             f"background-color: {color}; "
@@ -221,7 +187,7 @@ class PinWindow(Gtk.Window):
         if gdk_win is None:
             return
         display = gdk_win.get_display()
-        if self._drawing_mode:
+        if self._tool != TOOL_NONE:
             cursor_name = "crosshair"
         elif self._dragging:
             cursor_name = "grabbing"
@@ -230,69 +196,28 @@ class PinWindow(Gtk.Window):
         cursor = Gdk.Cursor.new_from_name(display, cursor_name)
         gdk_win.set_cursor(cursor)
 
-    def _phys_scale(self) -> float:
-        return self._scale * self._scale_factor
-
     def _rerender_display(self) -> None:
         disp_w = max(40, int(round(self._img_w * self._scale)))
         disp_h = max(40, int(round(self._img_h * self._scale)))
         phys_w = disp_w * self._scale_factor
         phys_h = disp_h * self._scale_factor
 
-        # At 1:1 HiDPI scale (e.g. 0.5 * 2 == 1.0), reuse the exact full-res original pixels!
         if abs(phys_w - self._img_w) <= 1 and abs(phys_h - self._img_h) <= 1:
             img = self._orig_img.copy()
-            stroke_scale = 1.0
+            ann_scale = 1.0
         else:
             img = self._orig_img.resize((phys_w, phys_h), Image.Resampling.LANCZOS)
-            stroke_scale = phys_w / float(self._img_w)
+            ann_scale = phys_w / float(self._img_w)
 
         draw = ImageDraw.Draw(img)
-        for stroke in self._strokes:
-            _draw_stroke(draw, stroke, scale=stroke_scale)
+        for ann in self._annotations:
+            draw_annotation(draw, ann, scale=ann_scale)
 
+        self._committed_img = img.copy()
         self._display_img = img
         self._display_draw = draw
         set_gtk_image_hidpi(self._image_widget, img, self._scale_factor)
         self.resize(disp_w + self.BORDER_PX * 2, disp_h + self.BORDER_PX * 2)
-
-    def _widget_to_image(self, x: float, y: float) -> tuple[float, float]:
-        ix = (x - self.BORDER_PX) / self._scale
-        iy = (y - self.BORDER_PX) / self._scale
-        ix = max(0.0, min(float(self._img_w), ix))
-        iy = max(0.0, min(float(self._img_h), iy))
-        return (ix, iy)
-
-    def _on_button_press(self, _widget: Gtk.Widget, event: Gdk.EventButton) -> bool:
-        if event.button == 3:
-            self._dragging = False
-            self._active_stroke = None
-            self._show_context_menu(event)
-            return True
-
-        if event.button == 1:
-            if self._drawing_mode:
-                pt = self._widget_to_image(event.x, event.y)
-                img_width = self._brush_width_logical / max(0.2, self._scale)
-                stroke = Stroke(
-                    color=self._brush_color,
-                    width=img_width,
-                    points=[pt],
-                )
-                self._strokes.append(stroke)
-                self._active_stroke = stroke
-                if self._display_draw is not None and self._display_img is not None:
-                    stroke_scale = self._display_img.width / float(self._img_w)
-                    _draw_stroke(self._display_draw, stroke, scale=stroke_scale)
-                    set_gtk_image_hidpi(self._image_widget, self._display_img, self._scale_factor)
-                return True
-            else:
-                self._dragging = True
-                self._drag_start_root = (event.x_root, event.y_root)
-                self._drag_start_win = self.get_position()
-                self._update_cursor()
-                return True
-        return False
 
     def _schedule_flush(self) -> None:
         if self._flush_pending:
@@ -307,18 +232,75 @@ class PinWindow(Gtk.Window):
 
         GLib.idle_add(_do)
 
-    def _on_motion(self, _widget: Gtk.Widget, event: Gdk.EventMotion) -> bool:
-        if self._drawing_mode and self._active_stroke is not None:
-            pt = self._widget_to_image(event.x, event.y)
-            last = self._active_stroke.points[-1]
-            if (pt[0] - last[0]) ** 2 + (pt[1] - last[1]) ** 2 >= 0.5:
-                self._active_stroke.points.append(pt)
-                if self._display_draw is not None and self._display_img is not None:
+    def _widget_to_image(self, x: float, y: float) -> tuple[float, float]:
+        ix = (x - self.BORDER_PX) / self._scale
+        iy = (y - self.BORDER_PX) / self._scale
+        ix = max(0.0, min(float(self._img_w), ix))
+        iy = max(0.0, min(float(self._img_h), iy))
+        return (ix, iy)
+
+    def _on_button_press(self, _widget: Gtk.Widget, event: Gdk.EventButton) -> bool:
+        if event.button == 3:
+            self._dragging = False
+            self._active_ann = None
+            self._show_context_menu(event)
+            return True
+
+        if event.button == 1:
+            if self._tool != TOOL_NONE:
+                pt = self._widget_to_image(event.x, event.y)
+                img_width = self._brush_width_logical / max(0.2, self._scale)
+                pts = [pt] if self._tool == TOOL_FREEHAND else [pt, pt]
+                ann = Annotation(
+                    kind=self._tool,
+                    color=self._brush_color,
+                    width=img_width,
+                    points=pts,
+                )
+                if self._display_img is not None:
+                    self._committed_img = self._display_img.copy()
+                self._annotations.append(ann)
+                self._active_ann = ann
+                if self._tool == TOOL_FREEHAND and self._display_draw is not None and self._display_img is not None:
                     s = self._display_img.width / float(self._img_w)
-                    p1 = (last[0] * s, last[1] * s)
-                    p2 = (pt[0] * s, pt[1] * s)
-                    w = max(1.0, self._active_stroke.width * s)
-                    _draw_segment(self._display_draw, p1, p2, self._active_stroke.color, w)
+                    draw_annotation(self._display_draw, ann, scale=s)
+                    self._schedule_flush()
+                return True
+            else:
+                self._dragging = True
+                self._drag_start_root = (event.x_root, event.y_root)
+                self._drag_start_win = self.get_position()
+                self._update_cursor()
+                return True
+        return False
+
+    def _on_motion(self, _widget: Gtk.Widget, event: Gdk.EventMotion) -> bool:
+        if self._tool != TOOL_NONE and self._active_ann is not None:
+            pt = self._widget_to_image(event.x, event.y)
+            if self._active_ann.kind == TOOL_FREEHAND:
+                last = self._active_ann.points[-1]
+                if (pt[0] - last[0]) ** 2 + (pt[1] - last[1]) ** 2 >= 0.5:
+                    self._active_ann.points.append(pt)
+                    if self._display_draw is not None and self._display_img is not None:
+                        s = self._display_img.width / float(self._img_w)
+                        p1 = (last[0] * s, last[1] * s)
+                        p2 = (pt[0] * s, pt[1] * s)
+                        w = max(1.0, self._active_ann.width * s)
+                        draw_segment(self._display_draw, p1, p2, self._active_ann.color, w)
+                        self._schedule_flush()
+            else:
+                shift = bool(event.state & Gdk.ModifierType.SHIFT_MASK)
+                start = self._active_ann.points[0]
+                end = constrain_square(start, pt) if shift else pt
+                end = (max(0.0, min(float(self._img_w), end[0])), max(0.0, min(float(self._img_h), end[1])))
+                self._active_ann.points[1] = end
+                if self._committed_img is not None:
+                    preview = self._committed_img.copy()
+                    draw = ImageDraw.Draw(preview)
+                    s = preview.width / float(self._img_w)
+                    draw_annotation(draw, self._active_ann, scale=s)
+                    self._display_img = preview
+                    self._display_draw = draw
                     self._schedule_flush()
             return True
 
@@ -332,8 +314,18 @@ class PinWindow(Gtk.Window):
 
     def _on_button_release(self, _widget: Gtk.Widget, event: Gdk.EventButton) -> bool:
         if event.button == 1:
-            if self._active_stroke is not None:
-                self._active_stroke = None
+            if self._active_ann is not None:
+                if self._active_ann.kind != TOOL_FREEHAND and len(self._active_ann.points) >= 2:
+                    p1, p2 = self._active_ann.points[0], self._active_ann.points[1]
+                    if abs(p2[0] - p1[0]) < 2.0 and abs(p2[1] - p1[1]) < 2.0:
+                        self._annotations.pop()
+                        self._rerender_display()
+                    elif self._display_img is not None:
+                        self._committed_img = self._display_img.copy()
+                        set_gtk_image_hidpi(self._image_widget, self._display_img, self._scale_factor)
+                elif self._display_img is not None:
+                    self._committed_img = self._display_img.copy()
+                self._active_ann = None
                 return True
             if self._dragging:
                 self._dragging = False
@@ -366,14 +358,14 @@ class PinWindow(Gtk.Window):
         ctrl = bool(event.state & Gdk.ModifierType.CONTROL_MASK)
 
         if keyval == Gdk.KEY_Escape:
-            if self._drawing_mode:
-                self.set_drawing_mode(False)
+            if self._tool != TOOL_NONE:
+                self.set_tool(TOOL_NONE)
             else:
                 self.destroy()
             return True
 
         if ctrl and keyval in (Gdk.KEY_z, Gdk.KEY_Z):
-            self.undo_stroke()
+            self.undo_annotation()
             return True
 
         if ctrl and keyval in (Gdk.KEY_s, Gdk.KEY_S):
@@ -391,30 +383,33 @@ class PinWindow(Gtk.Window):
 
         return False
 
-    def set_drawing_mode(self, enabled: bool) -> None:
-        self._drawing_mode = enabled
-        self._active_stroke = None
+    def set_tool(self, tool_id: str) -> None:
+        self._tool = tool_id
+        self._active_ann = None
         self._dragging = False
         self._update_border_style()
         self._update_cursor()
 
-    def undo_stroke(self) -> None:
-        if self._strokes:
-            self._strokes.pop()
+    def set_drawing_mode(self, enabled: bool) -> None:
+        self.set_tool(TOOL_FREEHAND if enabled else TOOL_NONE)
+
+    def undo_annotation(self) -> None:
+        if self._annotations:
+            self._annotations.pop()
             self._rerender_display()
 
-    def clear_strokes(self) -> None:
-        if self._strokes:
-            self._strokes.clear()
+    def clear_annotations(self) -> None:
+        if self._annotations:
+            self._annotations.clear()
             self._rerender_display()
 
     def _compose_pil(self) -> Image.Image:
-        """Render the full-resolution image with all drawing strokes composited."""
+        """Render the full-resolution image with all annotations composited."""
         img = self._orig_img.copy()
-        if self._strokes:
+        if self._annotations:
             draw = ImageDraw.Draw(img)
-            for stroke in self._strokes:
-                _draw_stroke(draw, stroke, scale=1.0)
+            for ann in self._annotations:
+                draw_annotation(draw, ann, scale=1.0)
         return img
 
     def copy_image(self) -> None:
@@ -467,14 +462,24 @@ class PinWindow(Gtk.Window):
         menu = Gtk.Menu()
         menu.attach_to_widget(self, None)
 
-        draw_item = Gtk.CheckMenuItem(label="涂写模式 (在图片上画画)")
-        draw_item.set_active(self._drawing_mode)
-        draw_item.connect("toggled", lambda item: self.set_drawing_mode(item.get_active()))
-        menu.append(draw_item)
+        tool_items = [
+            (TOOL_NONE, "拖动模式 (自由移动贴图)"),
+            (TOOL_FREEHAND, "✎ 画笔涂写"),
+            (TOOL_RECT, "□ 矩形 / 正方形框 (Shift画正方形)"),
+            (TOOL_ELLIPSE, "○ 圆形 / 椭圆框 (Shift画正圆)"),
+        ]
+        for tool_id, label in tool_items:
+            ti = Gtk.CheckMenuItem(label=label)
+            ti.set_draw_as_radio(True)
+            ti.set_active(self._tool == tool_id)
+            ti.connect("activate", self._make_tool_cb(tool_id))
+            menu.append(ti)
+
+        menu.append(Gtk.SeparatorMenuItem())
 
         color_item = Gtk.MenuItem(label="画笔颜色")
         color_menu = Gtk.Menu()
-        for name, rgba in BRUSH_COLORS:
+        for name, rgba, _hex in BRUSH_COLORS:
             ci = Gtk.CheckMenuItem(label=name)
             ci.set_draw_as_radio(True)
             ci.set_active(rgba == self._brush_color)
@@ -483,7 +488,7 @@ class PinWindow(Gtk.Window):
         color_item.set_submenu(color_menu)
         menu.append(color_item)
 
-        width_item = Gtk.MenuItem(label="画笔粗细")
+        width_item = Gtk.MenuItem(label="线条粗细")
         width_menu = Gtk.Menu()
         for name, width in BRUSH_WIDTHS:
             wi = Gtk.CheckMenuItem(label=name)
@@ -495,13 +500,13 @@ class PinWindow(Gtk.Window):
         menu.append(width_item)
 
         undo_item = Gtk.MenuItem(label="撤销上一笔 (Ctrl+Z)")
-        undo_item.set_sensitive(bool(self._strokes))
-        undo_item.connect("activate", lambda _i: self.undo_stroke())
+        undo_item.set_sensitive(bool(self._annotations))
+        undo_item.connect("activate", lambda _i: self.undo_annotation())
         menu.append(undo_item)
 
-        clear_item = Gtk.MenuItem(label="清空涂写")
-        clear_item.set_sensitive(bool(self._strokes))
-        clear_item.connect("activate", lambda _i: self.clear_strokes())
+        clear_item = Gtk.MenuItem(label="清空标注")
+        clear_item.set_sensitive(bool(self._annotations))
+        clear_item.connect("activate", lambda _i: self.clear_annotations())
         menu.append(clear_item)
 
         menu.append(Gtk.SeparatorMenuItem())
@@ -527,20 +532,26 @@ class PinWindow(Gtk.Window):
         self._context_menu = self._build_context_menu()
         self._context_menu.popup_at_pointer(event)
 
+    def _make_tool_cb(self, tool_id: str):
+        def _cb(item: Gtk.CheckMenuItem) -> None:
+            if item.get_active():
+                self.set_tool(tool_id)
+        return _cb
+
     def _make_color_cb(self, rgba: tuple[int, int, int, int]):
         def _cb(item: Gtk.CheckMenuItem) -> None:
             if item.get_active():
                 self._brush_color = rgba
-                if not self._drawing_mode:
-                    self.set_drawing_mode(True)
+                if self._tool == TOOL_NONE:
+                    self.set_tool(TOOL_FREEHAND)
         return _cb
 
     def _make_width_cb(self, width: float):
         def _cb(item: Gtk.CheckMenuItem) -> None:
             if item.get_active():
                 self._brush_width_logical = width
-                if not self._drawing_mode:
-                    self.set_drawing_mode(True)
+                if self._tool == TOOL_NONE:
+                    self.set_tool(TOOL_FREEHAND)
         return _cb
 
     def _on_window_destroy(self, _widget: Gtk.Widget) -> None:

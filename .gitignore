@@ -1,0 +1,20 @@
+# Build & package outputs (upload .deb via GitHub Releases instead)
+dist/
+build/
+*.deb
+*.ddeb
+*.changes
+*.buildinfo
+
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Local IDE / OS files
+.vscode/
+.idea/
+.DS_Store
+*~

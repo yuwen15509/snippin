@@ -12,6 +12,7 @@ from gi.repository import Gio, Gtk
 from PIL import Image
 
 from . import APP_ID
+from .annotations import Annotation, draw_annotation
 from .capture import (
     capture_fullscreen,
     copy_pil_to_clipboard,
@@ -21,6 +22,7 @@ from .capture import (
 )
 from .overlay import OverlayWindow
 from .pin_window import PinWindow
+from PIL import ImageDraw
 
 
 class SnippinApp(Gtk.Application):
@@ -100,10 +102,17 @@ class SnippinApp(Gtk.Application):
                 cropped: Image.Image,
                 logical_scale: float,
                 pos: tuple[int, int] | None,
+                annotations: list[Annotation],
             ) -> None:
                 self._overlay = None
-                self._store_capture(cropped, logical_scale, pos)
-                self._spawn_pin(cropped, logical_scale, pos)
+                # Store flattened version in clipboard/cache, while keeping editable vectors on PinWindow
+                flattened = cropped.copy()
+                if annotations:
+                    draw = ImageDraw.Draw(flattened)
+                    for ann in annotations:
+                        draw_annotation(draw, ann, scale=1.0)
+                self._store_capture(flattened, logical_scale, pos)
+                self._spawn_pin(cropped, logical_scale, pos, annotations)
 
             def on_cancel() -> None:
                 self._overlay = None
@@ -128,6 +137,7 @@ class SnippinApp(Gtk.Application):
         img: Image.Image,
         scale: float | None = None,
         pos: tuple[int, int] | None = None,
+        annotations: list[Annotation] | None = None,
     ) -> None:
         def on_pin_destroy(win: PinWindow) -> None:
             if win in self._pins:
@@ -137,6 +147,7 @@ class SnippinApp(Gtk.Application):
             image=img,
             initial_scale=scale,
             initial_pos=pos,
+            initial_annotations=annotations,
             on_destroy_cb=on_pin_destroy,
         )
         self._pins.append(win)
